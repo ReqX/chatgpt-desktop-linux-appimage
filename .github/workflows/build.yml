@@ -1,0 +1,92 @@
+name: Build ChatGPT AppImage
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a GitHub Release after verification
+        type: boolean
+        default: false
+  schedule:
+    - cron: '17 7 * * *'
+
+concurrency:
+  group: chatgpt-appimage
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Fetch and identify the upstream package
+        id: source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Do not publish from the schedule until an initial release has been approved.
+          if [[ $GITHUB_EVENT_NAME == schedule ]]; then
+            count=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 1 --json tagName --jq 'length')
+            if [[ $count == 0 ]]; then
+              echo 'No initial release; skipping scheduled build.'
+              exit 0
+            fi
+          fi
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 --max-time 240 \
+            https://persistent.oaistatic.com/codex-app-prod/linux/deb/latest/chatgpt_amd64.deb -o vendor.deb
+          version=$(dpkg-deb -f vendor.deb Version)
+          [[ $version =~ ^[0-9]+(\.[0-9]+)+$ ]]
+          read -r digest _ < <(sha256sum vendor.deb)
+          tag="v${version}-${digest:0:16}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$tag is already published; skipping repackaging."
+            exit 0
+          fi
+          printf 'tag=%s\nversion=%s\n' "$tag" "$version" >> "$GITHUB_OUTPUT"
+      - name: Package and verify
+        if: steps.source.outputs.tag != ''
+        shell: bash
+        env:
+          VERSION: ${{ steps.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends zsync libasound2t64 libgbm1 libgtk-3-0t64 libnss3
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage -o "$RUNNER_TEMP/appimagetool"
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64 -o "$RUNNER_TEMP/runtime"
+          chmod +x "$RUNNER_TEMP/appimagetool"
+          bash build.sh "$RUNNER_TEMP/vendor.deb" "$RUNNER_TEMP/appimagetool" \
+            "$RUNNER_TEMP/runtime" "$RUNNER_TEMP/dist" "$GITHUB_REPOSITORY"
+          cd "$RUNNER_TEMP/dist"
+          sha256sum -c ChatGPT-Desktop-x86_64.AppImage.sha256
+          actual=$(timeout 60 ./ChatGPT-Desktop-x86_64.AppImage --appimage-extract-and-run --version)
+          [[ $actual == "$VERSION" ]]
+          printf 'Verified packaged ChatGPT version %s\n' "$actual"
+      - name: Publish release
+        if: steps.source.outputs.tag != '' && (github.event_name == 'schedule' || inputs.publish)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.source.outputs.tag }}
+          VERSION: ${{ steps.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/dist"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --latest --title "ChatGPT Desktop $VERSION for Linux" \
+            --notes 'Unofficial AppImage packaging of the upstream Linux desktop download.' \
+            ChatGPT-Desktop-x86_64.AppImage ChatGPT-Desktop-x86_64.AppImage.zsync \
+            ChatGPT-Desktop-x86_64.AppImage.sha256 provenance.json
